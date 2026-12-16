@@ -112,15 +112,49 @@ docker-in-docker workspace the process runs in `/init.scope` and nested
 containers run in `/docker/<id>`. Limits can be set at any level, and the
 kernel enforces every limit from the process's cgroup up to the container root.
 
-`ContainerCPU` and `ContainerMemory` handle this as follows:
+How `ContainerCPU` and `ContainerMemory` read usage and limits depends on
+what `/sys/fs/cgroup` shows. But in both cases, usage is measured as:
 
-1. Check each cgroup from the process's cgroup up to the container root for a
+- CPU: the change in `usage_usec` from `cpu.stat` over the sample interval.
+- Memory: `memory.current` minus `inactive_file` from `memory.stat`.
+
+### Namespaced mount
+
+Usually the container has its own cgroup namespace, and `/sys/fs/cgroup` is
+the namespace's root (it has a `cgroup.type` file). This is the case for
+Docker and Kubernetes by default, sysbox, and envbox. clistat takes the root
+to be the container's own cgroup:
+
+- Usage is read at the root, so it covers every process in the container,
+  including nested containers and services outside the process's cgroup.
+- The memory limit is the root's `memory.max`. Limits below the root are
+  ignored.
+- The CPU limit is the smallest `cpu.max` from the process's cgroup up to the
+  root. This is for envbox, which copies its outer container's quota onto
+  `/init.scope`. That quota caps the whole container, so the copy is a valid
+  limit for its usage. And envbox sets the root's quota from the optional
+  `CODER_CPUS`, so it can be missing or looser than the copy.
+
+clistat can't check that the root is the container's own cgroup: cgroups
+above the root aren't visible, and the kernel doesn't record which cgroup is
+the container's. So, if the root is above the container's cgroup, usage
+includes cgroups outside the container. This happens when a container joins
+another container's cgroup namespace, for example a container started with
+`--cgroupns=host` inside a sysbox workspace, which reports the whole
+workspace's usage.
+
+### Host-root mount
+
+If `/sys/fs/cgroup` is the host's root cgroup (it has no `cgroup.type`
+file), as with `--cgroupns=host` or a privileged Kubernetes pod on
+containerd, clistat can't tell which cgroup is the container's. It handles
+this as follows:
+
+1. Check each cgroup from the process's cgroup up to `/sys/fs/cgroup` for a
    limit (`cpu.max` for CPU, `memory.max` for memory).
 1. For each limit found, read usage from the same cgroup that sets it. This
    usage includes every cgroup below it, so processes that share the limit
    are counted.
-   - CPU: the change in `usage_usec` from `cpu.stat` over the sample interval.
-   - Memory: `memory.current` minus `inactive_file` from `memory.stat`.
 1. Report the limit with the least room left (limit minus usage), since that
    is the one that will be hit first. If two limits have the same room left,
    the one nearest to the process is reported.
@@ -130,16 +164,20 @@ kernel enforces every limit from the process's cgroup up to the container root.
 If a cgroup sets a limit but does not have the usage files, usage of the
 process's own cgroup is used for that limit.
 
+If no limit is found, usage outside the process's own cgroup is missed, for
+example a container started inside the workspace, which gets its own cgroup
+outside the process's.
+
 Only one limit is reported. The result answers "how close is this process to
 being throttled or killed," not "what are all the limits."
 
 ### Limits outside the container
 
-clistat can only see cgroups inside the container's cgroup namespace. Limits
-set above the container root are not visible. For example, a Kubernetes
-pod-level limit is not visible from inside a container that has its own
-cgroup namespace. If such a limit is tighter than the container's own limit,
-clistat reports the container's limit.
+On a namespaced mount, clistat can only see cgroups inside the container's
+cgroup namespace. Limits set above the container root are not visible. For
+example, a Kubernetes pod-level limit is not visible from inside a container
+that has its own cgroup namespace. If such a limit is tighter than the
+container's own limit, clistat reports the container's limit.
 
 On cgroup v1, clistat reads the limit and usage from the container's own
 cgroup only.

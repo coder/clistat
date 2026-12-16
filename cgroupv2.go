@@ -44,6 +44,26 @@ type cgroupV2Statter struct {
 	parent *cgroupV2Statter
 	path   string
 	fs     afero.Fs
+	// namespaced is true when /sys/fs/cgroup is the root of the
+	// container's cgroup namespace (it has cgroup.type). It is set
+	// only on the process's own cgroup, not on its parents.
+	//
+	// On a namespaced mount, /sys/fs/cgroup is taken to be the
+	// container's own cgroup. We have to make that assumption:
+	// cgroups above the namespace root aren't visible, and containers
+	// are a userspace concept, so the kernel doesn't record which
+	// cgroup is the container's. Usage is read at /sys/fs/cgroup, so
+	// it covers every process in the container, including nested
+	// containers and services outside the process's cgroup.
+	//
+	// On a host-root mount, /sys/fs/cgroup is the host's root cgroup,
+	// and only runtime-specific names tell which of the process's
+	// ancestors is the container's cgroup. Rather than guessing from
+	// names, we fall back to the walk from the process's cgroup (see
+	// memoryWalk and cpuCountersWalk). The cost is that with no limit
+	// on that path, it reports only the process's own cgroup, so
+	// usage outside it is missed.
+	namespaced bool
 }
 
 func newCgroupV2Statter(fs afero.Fs, path string, depth int) (*cgroupV2Statter, error) {
@@ -88,7 +108,83 @@ func getFromParentOrFallback[T any](
 	return fallback()
 }
 
-// cpuCounters returns one counter for every cgroup, from s up to the
+// root returns the cgroup at /sys/fs/cgroup, s's topmost ancestor or
+// s itself if it has no parent.
+func (s cgroupV2Statter) root() *cgroupV2Statter {
+	c := &s
+	for c.parent != nil {
+		c = c.parent
+	}
+	return c
+}
+
+// cpuCounters returns the CPU counters that ContainerCPU samples.
+//
+// On a namespaced mount (see namespaced), it returns one counter for
+// the whole container (see cpuCountersAtRoot).
+//
+// On a host-root mount, the walk from the process's cgroup is used (see
+// cpuCountersWalk).
+func (s cgroupV2Statter) cpuCounters() ([]cpuCounter, error) {
+	if s.namespaced {
+		return s.cpuCountersAtRoot()
+	}
+	return s.cpuCountersWalk()
+}
+
+// cpuCountersAtRoot returns a single counter that reads usage from the
+// root's cpu.stat, so it covers the whole container.
+//
+// Its quota, however, is the smallest cpu.max from s up to the root, so a
+// quota below the root counts. This is to accommodate envbox, which
+// copies its outer container's quota onto /init.scope. That quota caps
+// the whole container, so comparing the copy with usage of the whole
+// container is right. And envbox sets the root's quota from the optional
+// CODER_CPUS, so it can be missing or looser than the copy.
+//
+// The downside is that a quota set on /init.scope alone, which doesn't
+// cap the rest of the container, would let Used exceed Total, but
+// Docker, Kubernetes, sysbox and envbox don't set such quotas.
+//
+// Usage is converted using the quota's period, as in cpuCountersWalk.
+func (s cgroupV2Statter) cpuCountersAtRoot() ([]cpuCounter, error) {
+	var (
+		total    float64
+		periodUs float64
+		found    bool
+	)
+	for c := &s; c != nil; c = c.parent {
+		quotaUs, p, ok, err := c.cpuMaxLocal()
+		if err != nil {
+			return nil, err
+		}
+		// Ties go to the cgroup nearest to s.
+		if ok && (!found || quotaUs/p < total) {
+			total, periodUs, found = quotaUs/p, p, true
+		}
+	}
+	if !found {
+		var err error
+		periodUs, err = s.cpuPeriod()
+		if err != nil {
+			return nil, xerrors.Errorf("get cpu period: %w", err)
+		}
+	}
+
+	root := s.root()
+	return []cpuCounter{{
+		total: total,
+		used: func() (float64, error) {
+			usageUs, err := root.cpuUsageUsLocal()
+			if err != nil {
+				return 0, err
+			}
+			return float64(usageUs) / periodUs, nil
+		},
+	}}, nil
+}
+
+// cpuCountersWalk returns one counter for every cgroup, from s up to the
 // root, whose cpu.max sets a quota. The kernel enforces each of these
 // quotas, so the caller reports whichever has the least room left.
 //
@@ -97,7 +193,7 @@ func getFromParentOrFallback[T any](
 // quota (for example /docker/<id> next to /init.scope in docker-in-docker).
 //
 // If no cgroup sets a quota, it returns a single unlimited counter for s.
-func (s cgroupV2Statter) cpuCounters() ([]cpuCounter, error) {
+func (s cgroupV2Statter) cpuCountersWalk() ([]cpuCounter, error) {
 	var counters []cpuCounter
 	for c := &s; c != nil; c = c.parent {
 		quotaUs, periodUs, ok, err := c.cpuMaxLocal()
@@ -312,7 +408,44 @@ func (s cgroupV2Statter) memoryInactiveFileBytes() (int64, error) {
 	return inactiveFileBytes, nil
 }
 
+// memory returns the memory usage and limit that ContainerMemory reports.
+//
+// On a namespaced mount (see namespaced), both are read at
+// /sys/fs/cgroup, whose memory.max is the container's limit. Limits below
+// it are ignored: Docker, Kubernetes, sysbox and envbox don't set one,
+// and comparing a child's limit with usage of the whole container would
+// overstate how full the child is.
+//
+// On a host-root mount, the walk from the process's cgroup is used (see
+// memoryWalk).
 func (s cgroupV2Statter) memory(p Prefix) (*Result, error) {
+	if s.namespaced {
+		return s.root().memoryLocal(p)
+	}
+	return s.memoryWalk(p)
+}
+
+// memoryLocal reads usage and limit from this cgroup's own files only.
+func (s cgroupV2Statter) memoryLocal(p Prefix) (*Result, error) {
+	used, err := s.memoryUsedLocal()
+	if err != nil {
+		return nil, err
+	}
+	limit, ok, err := s.memoryMaxLocal()
+	if err != nil {
+		return nil, err
+	}
+
+	r := &Result{Unit: "B", Prefix: p, Used: float64(used)}
+	if ok {
+		r.Total = ptr.To(limit)
+	}
+	return r, nil
+}
+
+// memoryWalk reports the memory limit with the least room left, from s up
+// to the root.
+func (s cgroupV2Statter) memoryWalk(p Prefix) (*Result, error) {
 	// https://docs.kernel.org/6.17/admin-guide/cgroup-v2.html#memory-interface-files
 	r := &Result{
 		Unit:   "B",
