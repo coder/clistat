@@ -129,11 +129,13 @@ to be the container's own cgroup:
   including nested containers and services outside the process's cgroup.
 - The memory limit is the root's `memory.max`. Limits below the root are
   ignored.
-- The CPU limit is the smallest `cpu.max` from the process's cgroup up to the
-  root. This is for envbox, which copies its outer container's quota onto
-  `/init.scope`. That quota caps the whole container, so the copy is a valid
-  limit for its usage. And envbox sets the root's quota from the optional
-  `CODER_CPUS`, so it can be missing or looser than the copy.
+- The CPU limit is the smaller of the root's `cpu.max` and that of the root's
+  child on the process's path, such as `/init.scope`. This is for envbox,
+  which copies its outer container's quota onto `/init.scope`. That quota
+  caps the whole container, so the copy is a valid limit for its usage. And
+  envbox sets the root's quota from the optional `CODER_CPUS`, so it can be
+  missing or looser than the copy. Quotas further down, such as `CPUQuota=`
+  on a systemd unit, cap only part of the container and are ignored.
 
 clistat can't check that the root is the container's own cgroup: cgroups
 above the root aren't visible, and the kernel doesn't record which cgroup is

@@ -118,6 +118,19 @@ func (s cgroupV2Statter) root() *cgroupV2Statter {
 	return c
 }
 
+// rootChild returns s's ancestor directly below the root, s itself if
+// its parent is the root, or nil if s is the root.
+func (s cgroupV2Statter) rootChild() *cgroupV2Statter {
+	if s.parent == nil {
+		return nil
+	}
+	c := &s
+	for c.parent.parent != nil {
+		c = c.parent
+	}
+	return c
+}
+
 // cpuCounters returns the CPU counters that ContainerCPU samples.
 //
 // On a namespaced mount (see namespaced), it returns one counter for
@@ -135,30 +148,38 @@ func (s cgroupV2Statter) cpuCounters() ([]cpuCounter, error) {
 // cpuCountersAtRoot returns a single counter that reads usage from the
 // root's cpu.stat, so it covers the whole container.
 //
-// Its quota, however, is the smallest cpu.max from s up to the root, so a
-// quota below the root counts. This is to accommodate envbox, which
-// copies its outer container's quota onto /init.scope. That quota caps
-// the whole container, so comparing the copy with usage of the whole
-// container is right. And envbox sets the root's quota from the optional
-// CODER_CPUS, so it can be missing or looser than the copy.
+// Its quota, however, is the smaller of the root's cpu.max and that of
+// the root's child on the path to s, such as /init.scope. This is to
+// accommodate envbox, which copies its outer container's quota onto
+// /init.scope. That quota caps the whole container, so comparing the
+// copy with usage of the whole container is right. And envbox sets the
+// root's quota from the optional CODER_CPUS, so it can be missing or
+// looser than the copy.
 //
-// The downside is that a quota set on /init.scope alone, which doesn't
-// cap the rest of the container, would let Used exceed Total, but
+// Quotas further down, such as CPUQuota= on a systemd unit, cap only
+// part of the container, so they are ignored. A quota on the root's
+// child other than envbox's copy would still let Used exceed Total, but
 // Docker, Kubernetes, sysbox and envbox don't set such quotas.
 //
-// Usage is converted using the quota's period, as in cpuCountersWalk.
+// Usage is converted using the quota's period, as in cpuCountersWalk
+// (see #46).
 func (s cgroupV2Statter) cpuCountersAtRoot() ([]cpuCounter, error) {
 	var (
 		total    float64
 		periodUs float64
 		found    bool
 	)
-	for c := &s; c != nil; c = c.parent {
+	root := s.root()
+	// The root's child comes first, so it wins a tie, and its period
+	// is used to convert usage.
+	for _, c := range []*cgroupV2Statter{s.rootChild(), root} {
+		if c == nil {
+			continue
+		}
 		quotaUs, p, ok, err := c.cpuMaxLocal()
 		if err != nil {
 			return nil, err
 		}
-		// Ties go to the cgroup nearest to s.
 		if ok && (!found || quotaUs/p < total) {
 			total, periodUs, found = quotaUs/p, p, true
 		}
@@ -171,7 +192,6 @@ func (s cgroupV2Statter) cpuCountersAtRoot() ([]cpuCounter, error) {
 		}
 	}
 
-	root := s.root()
 	return []cpuCounter{{
 		total: total,
 		used: func() (float64, error) {

@@ -720,8 +720,9 @@ func TestStatter(t *testing.T) {
 				// This is a namespaced mount: /sys/fs/cgroup is the root of
 				// the container's cgroup namespace (it has cgroup.type) and is
 				// taken to be the container's own cgroup, so usage and the
-				// memory limit are read there. The CPU limit is the smallest
-				// quota from /init.scope up to the root.
+				// memory limit are read there. The CPU limit is the smaller of
+				// the root's quota and that of the root's child on the
+				// process's path.
 				//
 				// The process runs in /init.scope. A container started inside
 				// the container gets a cgroup below the root but outside
@@ -1088,6 +1089,46 @@ func TestStatter(t *testing.T) {
 					assert.Equal(t, 1.5, cpu.Used)
 					require.NotNil(t, cpu.Total)
 					assert.Equal(t, 2.0, *cpu.Total)
+				})
+
+				t.Run("CPU/DeeperQuotaIgnored", func(t *testing.T) {
+					t.Parallel()
+
+					// The process runs in a systemd unit two levels below the
+					// root, with CPUQuota=50%, as when the agent runs as a
+					// systemd service. That quota caps only the unit, not the
+					// whole container, so it is ignored. /system.slice, the
+					// root's child on the path, has 1.5 cores and the root 2,
+					// so /system.slice's quota is reported.
+					systemSlice := filepath.Join(root, "system.slice")
+					agentService := filepath.Join(systemSlice, "coder-agent.service")
+					fs := initFS(t, map[string]string{
+						procOneCgroup:  "0::/init.scope",
+						procSelfCgroup: "0::/system.slice/coder-agent.service",
+						procMounts:     fsContainerCgroupV2[procMounts],
+						sysCgroupType:  "domain",
+
+						filepath.Join(root, cgroupV2CPUMax):          "200000 100000",
+						filepath.Join(root, cgroupV2CPUStat):         "usage_usec 0",
+						filepath.Join(systemSlice, cgroupV2CPUMax):   "150000 100000",
+						filepath.Join(systemSlice, cgroupV2CPUStat):  "usage_usec 0",
+						filepath.Join(agentService, cgroupV2CPUMax):  "50000 100000",
+						filepath.Join(agentService, cgroupV2CPUStat): "usage_usec 0",
+					})
+					fakeWait := func(time.Duration) {
+						mungeFS(t, fs, filepath.Join(root, cgroupV2CPUStat), "usage_usec 151000")
+						mungeFS(t, fs, filepath.Join(systemSlice, cgroupV2CPUStat), "usage_usec 1000")
+						mungeFS(t, fs, filepath.Join(agentService, cgroupV2CPUStat), "usage_usec 1000")
+					}
+					s, err := New(WithFS(fs), withWait(fakeWait), withIsCgroupV2(true))
+					require.NoError(t, err)
+
+					cpu, err := s.ContainerCPU()
+					require.NoError(t, err)
+					require.NotNil(t, cpu)
+					assert.Equal(t, 1.51, cpu.Used)
+					require.NotNil(t, cpu.Total)
+					assert.Equal(t, 1.5, *cpu.Total)
 				})
 			})
 		})

@@ -81,10 +81,10 @@ func (s *Statter) getCgroupStatter() (cgroupStatter, error) {
 // The total is read from the relevant path in /sys/fs/cgroup.
 // On cgroup v2, if /sys/fs/cgroup is the root of the container's cgroup
 // namespace, usage of the whole container is read there, and the total is
-// the smallest quota from the process's cgroup up to it. Otherwise, every
-// quota from the process's cgroup up to /sys/fs/cgroup applies, so the one
-// with the least room left is reported, with usage read from the cgroup
-// that sets it.
+// the smaller of its quota and that of its child on the process's path.
+// Otherwise, every quota from the process's cgroup up to /sys/fs/cgroup
+// applies, so the one with the least room left is reported, with usage
+// read from the cgroup that sets it.
 // If there is no limit set, Total is nil.
 // If the system is not containerized, this always returns nil.
 func (s *Statter) ContainerCPU() (*Result, error) {
