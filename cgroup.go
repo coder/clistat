@@ -59,7 +59,17 @@ func (s *Statter) getCgroupStatter() (cgroupStatter, error) {
 			return nil, xerrors.Errorf("get current cgroup: %w", err)
 		}
 
-		return newCgroupV2Statter(s.fs, cgroupPath, 1)
+		st, err := newCgroupV2Statter(s.fs, cgroupPath, 1)
+		if err != nil {
+			return nil, err
+		}
+
+		st.namespaced, err = afero.Exists(s.fs, sysCgroupType)
+		if err != nil {
+			return nil, xerrors.Errorf("check file exists %s: %w", sysCgroupType, err)
+		}
+
+		return st, nil
 	}
 
 	return &cgroupV1Statter{fs: s.fs}, nil
@@ -69,9 +79,12 @@ func (s *Statter) getCgroupStatter() (cgroupStatter, error) {
 // This is calculated as difference of two samples of the
 // CPU usage of the container cgroup.
 // The total is read from the relevant path in /sys/fs/cgroup.
-// On cgroup v2, every quota from the process's cgroup up to the container
-// root applies, so the one with the least room left is reported, with
-// usage read from the cgroup that sets it.
+// On cgroup v2, if /sys/fs/cgroup is the root of the container's cgroup
+// namespace, usage of the whole container is read there, and the total is
+// the smaller of its quota and that of its child on the process's path.
+// Otherwise, every quota from the process's cgroup up to /sys/fs/cgroup
+// applies, so the one with the least room left is reported, with usage
+// read from the cgroup that sets it.
 // If there is no limit set, Total is nil.
 // If the system is not containerized, this always returns nil.
 func (s *Statter) ContainerCPU() (*Result, error) {
@@ -143,9 +156,11 @@ func (s *Statter) isCgroupV2() bool {
 }
 
 // ContainerMemory returns the memory usage of the container cgroup.
-// On cgroup v2, every memory.max from the process's cgroup up to the
-// container root applies, so the one with the least room left is
-// reported, with usage read from the cgroup that sets it.
+// On cgroup v2, if /sys/fs/cgroup is the root of the container's cgroup
+// namespace, usage and limit are both read there. Otherwise, every
+// memory.max from the process's cgroup up to /sys/fs/cgroup applies, so
+// the one with the least room left is reported, with usage read from the
+// cgroup that sets it.
 // If the system is not containerized, this always returns nil.
 func (s *Statter) ContainerMemory(p Prefix) (*Result, error) {
 	if s.cgroupStatter == nil {
