@@ -114,10 +114,21 @@ func TestStatter(t *testing.T) {
 
 	// Sometimes we do need to "fake" some stuff
 	// that happens while we wait.
-	withWait := func(waitF func(time.Duration)) Option {
+	// withElapsed also moves the clock forward by elapsed.
+	withElapsed := func(elapsed time.Duration, waitF func(time.Duration)) Option {
 		return func(s *Statter) {
-			s.wait = waitF
+			now := time.Unix(0, 0)
+			s.now = func() time.Time { return now }
+			s.wait = func(d time.Duration) {
+				waitF(d)
+				now = now.Add(elapsed)
+			}
 		}
+	}
+
+	// withWait moves the clock forward by the default sample interval.
+	withWait := func(waitF func(time.Duration)) Option {
+		return withElapsed(100*time.Millisecond, waitF)
 	}
 
 	// Other times we just want things to run fast.
@@ -139,6 +150,70 @@ func TestStatter(t *testing.T) {
 			}
 		}
 	}
+
+	// Used must be CPU time divided by the time that passed, whatever the
+	// quota period and the sample interval are.
+	t.Run("ContainerCPU/Elapsed", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name     string
+			periodUs int64
+			usageUs  int64
+			interval time.Duration
+			elapsed  time.Duration
+			expected float64
+		}{
+			{"DefaultPeriod", 100000, 60000, 100 * time.Millisecond, 100 * time.Millisecond, 0.6},
+			{"ShortPeriod", 50000, 60000, 100 * time.Millisecond, 100 * time.Millisecond, 0.6},
+			{"LongInterval", 100000, 600000, time.Second, time.Second, 0.6},
+			{"LateWakeup", 100000, 60000, 100 * time.Millisecond, 150 * time.Millisecond, 0.4},
+			{"ClockDidNotAdvance", 100000, 60000, 100 * time.Millisecond, 0, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				t.Run("CgroupV1", func(t *testing.T) {
+					t.Parallel()
+
+					fs := initFS(t, fsContainerCgroupV1)
+					mungeFS(t, fs, cgroupV1CFSPeriodUs, strconv.FormatInt(tc.periodUs, 10))
+					mungeFS(t, fs, cgroupV1CFSQuotaUs, strconv.FormatInt(tc.periodUs, 10))
+					fakeWait := func(time.Duration) {
+						mungeFS(t, fs, cgroupV1CPUAcctUsage, strconv.FormatInt(tc.usageUs*1000, 10))
+					}
+					s, err := New(WithFS(fs), WithSampleInterval(tc.interval), withElapsed(tc.elapsed, fakeWait), withIsCgroupV2(false))
+					require.NoError(t, err)
+
+					cpu, err := s.ContainerCPU()
+					require.NoError(t, err)
+					require.NotNil(t, cpu)
+					assert.InDelta(t, tc.expected, cpu.Used, 1e-9)
+					require.NotNil(t, cpu.Total)
+					assert.Equal(t, 1.0, *cpu.Total)
+				})
+
+				t.Run("CgroupV2", func(t *testing.T) {
+					t.Parallel()
+
+					fs := initFS(t, fsContainerCgroupV2)
+					mungeFS(t, fs, filepath.Join(cgroupRootPath, cgroupV2Path, cgroupV2CPUMax), fmt.Sprintf("%d %d", tc.periodUs, tc.periodUs))
+					fakeWait := func(time.Duration) {
+						mungeFS(t, fs, filepath.Join(cgroupRootPath, cgroupV2Path, cgroupV2CPUStat), fmt.Sprintf("usage_usec %d", tc.usageUs))
+					}
+					s, err := New(WithFS(fs), WithSampleInterval(tc.interval), withElapsed(tc.elapsed, fakeWait), withIsCgroupV2(true))
+					require.NoError(t, err)
+
+					cpu, err := s.ContainerCPU()
+					require.NoError(t, err)
+					require.NotNil(t, cpu)
+					assert.InDelta(t, tc.expected, cpu.Used, 1e-9)
+					require.NotNil(t, cpu.Total)
+					assert.Equal(t, 1.0, *cpu.Total)
+				})
+			})
+		}
+	})
 
 	// For container-specific measurements, everything we need
 	// can be read from the filesystem. We control the FS, so
