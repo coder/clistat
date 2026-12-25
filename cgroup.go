@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/afero"
 	"golang.org/x/xerrors"
@@ -39,9 +40,22 @@ type cgroupStatter interface {
 type cpuCounter struct {
 	// total is the quota in cores. A value <= 0 means no quota.
 	total float64
-	// used returns the cumulative usage counter, in the same unit as total
-	// once the difference between two samples is taken.
-	used func() (float64, error)
+	// used returns the cumulative CPU time used.
+	used func() (time.Duration, error)
+}
+
+// cpuSample is a reading of a cpuCounter and the time it was taken.
+type cpuSample struct {
+	used time.Duration
+	at   time.Time
+}
+
+func (s *Statter) sampleCPU(c cpuCounter) (cpuSample, error) {
+	used, err := c.used()
+	if err != nil {
+		return cpuSample{}, xerrors.Errorf("get cgroup CPU usage: %w", err)
+	}
+	return cpuSample{used: used, at: s.now()}, nil
 }
 
 func (s *Statter) getCgroupStatter() (cgroupStatter, error) {
@@ -77,7 +91,8 @@ func (s *Statter) getCgroupStatter() (cgroupStatter, error) {
 
 // ContainerCPU returns the CPU usage of the container cgroup.
 // This is calculated as difference of two samples of the
-// CPU usage of the container cgroup.
+// CPU usage of the container cgroup, divided by the time that
+// passed between them.
 // The total is read from the relevant path in /sys/fs/cgroup.
 // On cgroup v2, if /sys/fs/cgroup is the root of the container's cgroup
 // namespace, usage of the whole container is read there, and the total is
@@ -97,11 +112,11 @@ func (s *Statter) ContainerCPU() (*Result, error) {
 		return nil, xerrors.Errorf("get cpu counters: %w", err)
 	}
 
-	first := make([]float64, len(counters))
+	first := make([]cpuSample, len(counters))
 	for i, c := range counters {
-		first[i], err = c.used()
+		first[i], err = s.sampleCPU(c)
 		if err != nil {
-			return nil, xerrors.Errorf("get cgroup CPU usage: %w", err)
+			return nil, err
 		}
 	}
 
@@ -116,21 +131,25 @@ func (s *Statter) ContainerCPU() (*Result, error) {
 		bestHeadroom float64
 	)
 	for i, c := range counters {
-		used2, err := c.used()
+		second, err := s.sampleCPU(c)
 		if err != nil {
-			return nil, xerrors.Errorf("get cgroup CPU usage: %w", err)
+			return nil, err
 		}
 
-		used1 := first[i]
-		if used2 < used1 {
+		used := second.used - first[i].used
+		if used < 0 {
 			// Someone reset the counter. Best we can do is count from zero.
-			used1 = 0
+			used = second.used
 		}
 
 		r := &Result{
 			Unit:   "cores",
-			Used:   used2 - used1,
 			Prefix: PrefixDefault,
+		}
+		// The wait can take longer than the sample interval, for example when
+		// this process is throttled, so use the time that actually passed.
+		if elapsed := second.at.Sub(first[i].at); elapsed > 0 {
+			r.Used = float64(used) / float64(elapsed)
 		}
 		if c.total <= 0 {
 			if best == nil {

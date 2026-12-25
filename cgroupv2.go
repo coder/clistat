@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/spf13/afero"
 	"golang.org/x/xerrors"
@@ -24,11 +25,6 @@ const (
 	cgroupV2MemoryMaxBytes = "memory.max"
 	// Other memory stats - we are interested in total_inactive_file
 	cgroupV2MemoryStat = "memory.stat"
-
-	// Default period for cpu.max as documented in the kernel docs.
-	// The default period is 100000 microseconds (100ms).
-	// Ref: https://docs.kernel.org/6.17/admin-guide/cgroup-v2.html#cpu-interface-files
-	cgroupV2DefaultPeriodUs = 100000
 
 	// What is the maximum cgroup depth we support?
 	// We only expect to see a depth of around 3-4 at max, but we
@@ -160,47 +156,28 @@ func (s cgroupV2Statter) cpuCounters() ([]cpuCounter, error) {
 // part of the container, so they are ignored. A quota on the root's
 // child other than envbox's copy would still let Used exceed Total, but
 // Docker, Kubernetes, sysbox and envbox don't set such quotas.
-//
-// Usage is converted using the quota's period, as in cpuCountersWalk
-// (see #46).
 func (s cgroupV2Statter) cpuCountersAtRoot() ([]cpuCounter, error) {
 	var (
-		total    float64
-		periodUs float64
-		found    bool
+		total float64
+		found bool
 	)
 	root := s.root()
-	// The root's child comes first, so it wins a tie, and its period
-	// is used to convert usage.
 	for _, c := range []*cgroupV2Statter{s.rootChild(), root} {
 		if c == nil {
 			continue
 		}
-		quotaUs, p, ok, err := c.cpuMaxLocal()
+		quotaUs, periodUs, ok, err := c.cpuMaxLocal()
 		if err != nil {
 			return nil, err
 		}
-		if ok && (!found || quotaUs/p < total) {
-			total, periodUs, found = quotaUs/p, p, true
-		}
-	}
-	if !found {
-		var err error
-		periodUs, err = s.cpuPeriod()
-		if err != nil {
-			return nil, xerrors.Errorf("get cpu period: %w", err)
+		if ok && (!found || quotaUs/periodUs < total) {
+			total, found = quotaUs/periodUs, true
 		}
 	}
 
 	return []cpuCounter{{
 		total: total,
-		used: func() (float64, error) {
-			usageUs, err := root.cpuUsageUsLocal()
-			if err != nil {
-				return 0, err
-			}
-			return float64(usageUs) / periodUs, nil
-		},
+		used:  root.cpuUsageLocal,
 	}}, nil
 }
 
@@ -226,12 +203,8 @@ func (s cgroupV2Statter) cpuCountersWalk() ([]cpuCounter, error) {
 
 		counters = append(counters, cpuCounter{
 			total: quotaUs / periodUs,
-			used: func() (float64, error) {
-				usageUs, err := s.cpuUsageUsAt(c)
-				if err != nil {
-					return 0, err
-				}
-				return float64(usageUs) / periodUs, nil
+			used: func() (time.Duration, error) {
+				return s.cpuUsageAt(c)
 			},
 		})
 	}
@@ -239,20 +212,7 @@ func (s cgroupV2Statter) cpuCountersWalk() ([]cpuCounter, error) {
 		return counters, nil
 	}
 
-	periodUs, err := s.cpuPeriod()
-	if err != nil {
-		return nil, xerrors.Errorf("get cpu period: %w", err)
-	}
-
-	return []cpuCounter{{
-		used: func() (float64, error) {
-			usageUs, err := s.cpuUsageUsLocal()
-			if err != nil {
-				return 0, err
-			}
-			return float64(usageUs) / periodUs, nil
-		},
-	}}, nil
+	return []cpuCounter{{used: s.cpuUsageLocal}}, nil
 }
 
 // cpuMaxLocal reads this cgroup's own cpu.max. ok is false when the file
@@ -276,23 +236,23 @@ func (s cgroupV2Statter) cpuMaxLocal() (quotaUs, periodUs float64, ok bool, err 
 	return float64(quota), float64(period), true, nil
 }
 
-// cpuUsageUsAt returns usage_usec for the quota set on c. If c does not
-// expose cpu.stat, it falls back to the process's own cgroup.
-func (s cgroupV2Statter) cpuUsageUsAt(c *cgroupV2Statter) (int64, error) {
-	if usageUs, err := c.cpuUsageUsLocal(); err != nil {
+// cpuUsageAt returns the CPU time used for the quota set on c. If c does
+// not expose cpu.stat, it falls back to the process's own cgroup.
+func (s cgroupV2Statter) cpuUsageAt(c *cgroupV2Statter) (time.Duration, error) {
+	if usage, err := c.cpuUsageLocal(); err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return 0, xerrors.Errorf("read limit owner cpu: %w", err)
 		}
 		// The limit owner does not expose cpu.stat, so fall back to the
 		// process's own cgroup below.
 	} else {
-		return usageUs, nil
+		return usage, nil
 	}
 
-	return s.cpuUsageUsLocal()
+	return s.cpuUsageLocal()
 }
 
-func (s cgroupV2Statter) cpuUsageUsLocal() (int64, error) {
+func (s cgroupV2Statter) cpuUsageLocal() (time.Duration, error) {
 	cpuStatPath := filepath.Join(s.path, cgroupV2CPUStat)
 
 	usageUs, err := readInt64Prefix(s.fs, cpuStatPath, "usage_usec")
@@ -300,27 +260,7 @@ func (s cgroupV2Statter) cpuUsageUsLocal() (int64, error) {
 		return 0, xerrors.Errorf("get cgroupv2 cpu used: %w", err)
 	}
 
-	return usageUs, nil
-}
-
-func (s cgroupV2Statter) cpuPeriod() (float64, error) {
-	cpuMaxPath := filepath.Join(s.path, cgroupV2CPUMax)
-
-	periodUs, err := readInt64SepIdx(s.fs, cpuMaxPath, " ", 1)
-	if err != nil {
-		if !errors.Is(err, strconv.ErrSyntax) && !errors.Is(err, fs.ErrNotExist) {
-			return 0, xerrors.Errorf("get cpu period: %w", err)
-		}
-
-		// If the value is not a valid integer or the cpu.max file does
-		// not exist, try the parent or return the default period. This can
-		// happen in system-level cgroups like init.scope where cpu.max may not exist.
-		return getFromParentOrFallback(&s, (*cgroupV2Statter).cpuPeriod, func() (float64, error) {
-			return cgroupV2DefaultPeriodUs, nil
-		})
-	}
-
-	return float64(periodUs), nil
+	return time.Duration(usageUs) * time.Microsecond, nil
 }
 
 // memoryMaxLocal reads this cgroup's own memory.max. ok is false when the

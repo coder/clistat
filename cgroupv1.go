@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/go-multierror"
 	"github.com/spf13/afero"
@@ -48,7 +49,7 @@ func (s cgroupV1Statter) cpuCounters() ([]cpuCounter, error) {
 	return []cpuCounter{{total: total, used: s.cpuUsed}}, nil
 }
 
-func (s cgroupV1Statter) cpuUsed() (used float64, err error) {
+func (s cgroupV1Statter) cpuUsed() (used time.Duration, err error) {
 	usageNs, err := readInt64(s.fs, cgroupV1CPUAcctUsage)
 	if err != nil {
 		// Try alternate path under /sys/fs/cgroup/cpuacct
@@ -61,21 +62,7 @@ func (s cgroupV1Statter) cpuUsed() (used float64, err error) {
 		}
 	}
 
-	// usage is in ns, convert to us
-	usageNs /= 1000
-	periodUs, err := readInt64(s.fs, cgroupV1CFSPeriodUs)
-	if err != nil {
-		// Try alternate path under /sys/fs/cpu
-		var merr error
-		merr = multierror.Append(merr, xerrors.Errorf("get cpu period: %w", err))
-		periodUs, err = readInt64(s.fs, strings.Replace(cgroupV1CFSPeriodUs, "cpu,cpuacct", "cpu", 1))
-		if err != nil {
-			merr = multierror.Append(merr, xerrors.Errorf("get cpu period: %w", err))
-			return 0, merr
-		}
-	}
-
-	return float64(usageNs) / float64(periodUs), nil
+	return time.Duration(usageNs), nil
 }
 
 func (s cgroupV1Statter) cpuTotal() (total float64, err error) {

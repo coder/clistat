@@ -146,6 +146,7 @@ type Statter struct {
 	sampleInterval   time.Duration
 	nproc            int
 	wait             func(time.Duration)
+	now              func() time.Time
 	logger           slog.Logger
 	cgroupStatter    cgroupStatter
 	cgroupV2Detector func(afero.Fs) bool
@@ -192,6 +193,7 @@ func New(opts ...Option) (*Statter, error) {
 		wait: func(d time.Duration) {
 			<-time.After(d)
 		},
+		now: time.Now,
 		cgroupV2Detector: func(_ afero.Fs) bool {
 			return isCgroupV2(cgroupRootPath)
 		},
