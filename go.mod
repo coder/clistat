@@ -1,6 +1,6 @@
 module github.com/coder/clistat
 
-go 1.23.1
+go 1.25.0
 
 require (
 	cdr.dev/slog/v3 v3.0.0-rc1
@@ -22,7 +22,7 @@ require (
 	github.com/prometheus/procfs v0.15.1 // indirect
 	go.opentelemetry.io/otel v1.33.0 // indirect
 	go.opentelemetry.io/otel/trace v1.33.0 // indirect
-	golang.org/x/text v0.22.0 // indirect
+	golang.org/x/text v0.39.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	howett.net/plist v1.0.0 // indirect
 )
