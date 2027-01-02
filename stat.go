@@ -212,6 +212,11 @@ func New(opts ...Option) (*Statter, error) {
 	return s, nil
 }
 
+// Both counters use the same unit. Only their delta ratio matters.
+type cpuSample struct {
+	total, idle int64
+}
+
 // HostCPU returns the CPU usage of the host. This is calculated by
 // taking two samples of CPU usage and calculating the difference.
 // Total will always be equal to the number of cores.
@@ -225,23 +230,22 @@ func (s *Statter) HostCPU() (*Result, error) {
 		Total:  ptr.To(float64(s.nproc)),
 		Prefix: PrefixDefault,
 	}
-	c1, err := s.hi.CPUTime()
+	c1, err := s.hostCPUSample()
 	if err != nil {
 		return nil, xerrors.Errorf("get first cpu sample: %w", err)
 	}
 	s.wait(s.sampleInterval)
-	c2, err := s.hi.CPUTime()
+	c2, err := s.hostCPUSample()
 	if err != nil {
 		return nil, xerrors.Errorf("get second cpu sample: %w", err)
 	}
-	total := c2.Total() - c1.Total()
+	total := c2.total - c1.total
 	if total == 0 {
 		return r, nil // no change
 	}
-	idle := c2.Idle - c1.Idle
+	idle := c2.idle - c1.idle
 	used := total - idle
-	scaleFactor := float64(s.nproc) / total.Seconds()
-	r.Used = used.Seconds() * scaleFactor
+	r.Used = float64(used) / float64(total) * float64(s.nproc)
 	return r, nil
 }
 

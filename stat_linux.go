@@ -1,12 +1,49 @@
 package clistat
 
 import (
+	"bufio"
 	"context"
+	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/afero"
 )
+
+// Read aggregate ticks directly. Converting cumulative CPU seconds to a
+// time.Duration can overflow on machines with many cores and long uptimes.
+func (s *Statter) hostCPUSample() (cpuSample, error) {
+	f, err := s.fs.Open("/proc/stat")
+	if err != nil {
+		return cpuSample{}, err
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	if !scanner.Scan() && scanner.Err() != nil {
+		return cpuSample{}, scanner.Err()
+	}
+	fields := strings.Fields(scanner.Text())
+	if len(fields) < 5 || fields[0] != "cpu" {
+		return cpuSample{}, fmt.Errorf("missing aggregate CPU counters in /proc/stat")
+	}
+
+	// Use user through steal, as in go-sysinfo. Guest and guest_nice
+	// are already included in user and nice.
+	var sample cpuSample
+	for i, field := range fields[1:min(len(fields), 9)] {
+		ticks, err := strconv.ParseInt(field, 10, 64)
+		if err != nil {
+			return cpuSample{}, fmt.Errorf("parse /proc/stat CPU counter: %w", err)
+		}
+		sample.total += ticks
+		if i == 3 {
+			sample.idle = ticks
+		}
+	}
+	return sample, nil
+}
 
 func (s *Statter) numCPU() int {
 	procCPUInfo, err := afero.ReadFile(s.fs, "/proc/cpuinfo")
