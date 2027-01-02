@@ -1336,6 +1336,7 @@ func mungeFS(t testing.TB, fs afero.Fs, k, v string) {
 
 var (
 	fsHostOnly = map[string]string{
+		"/proc/stat":   "cpu 100 0 0 500",
 		procOneCgroup:  "0::/",
 		procSelfCgroup: "0::/",
 		procMounts:     "/dev/sda1 / ext4 rw,relatime 0 0",
